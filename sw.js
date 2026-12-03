@@ -3,7 +3,7 @@
    - Thư viện từ CDN (three.js, mqtt) được lưu lại sau lần tải đầu.
    - KHÔNG đụng tới YouTube, kết nối MQTT/WebRTC: để trình duyệt tự xử lý.
    Khi sửa index.html, đổi VERSION bên dưới để máy người dùng nhận bản mới. */
-const VERSION = 'v1';
+const VERSION = 'v3';
 const SHELL_CACHE = 'mbk3d-shell-' + VERSION;
 const RUNTIME_CACHE = 'mbk3d-runtime-' + VERSION;
 const SHELL_FILES = [

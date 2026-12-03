@@ -714,6 +714,9 @@
     import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
     const WORLD_SCALE = 250;
+    const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      (navigator.maxTouchPoints > 1 && Math.min(window.innerWidth, window.innerHeight) < 700);
+    let lastFrameMs = 0;
     const MAX_MICS_IN_ROOM = 2;
 
     const ROOM_CONFIGS = {
@@ -790,6 +793,31 @@
     let lastTvAnchorKey = '';
     let voiceCompSec = 0;
     let isHoldingMic = false;
+
+    // Độ lệch đồng hồ giữa máy mình và từng người trong phòng (đo bằng ping-pong, lấy mẫu có RTT nhỏ nhất)
+    const clockOffsets = new Map();   // peerId -> { offset (đồng hồ họ - đồng hồ mình, ms), rtt, samples[] }
+    let lastTimePingAt = 0;
+    function noteClockSample(peerId, t0, tr, t2) {
+      const rtt = t2 - t0;
+      if (!(rtt >= 0) || rtt > 8000) return;
+      const offset = tr - (t0 + rtt / 2);
+      const rec = clockOffsets.get(peerId) || { samples: [] };
+      rec.samples.push({ rtt, offset });
+      if (rec.samples.length > 8) rec.samples.shift();
+      const best = rec.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+      rec.offset = best.offset;
+      rec.rtt = best.rtt;
+      clockOffsets.set(peerId, rec);
+    }
+    function sendTimePing() {
+      if (!activeCode || !roomState || !mqttConnected) return;
+      const nowMs = Date.now();
+      if (nowMs - lastTimePingAt < 800) return;
+      lastTimePingAt = nowMs;
+      publishRoomEvent(activeCode, { type: 'TIME_PING', from: myId, t0: nowMs });
+    }
+    setInterval(sendTimePing, 5000);
+    setTimeout(sendTimePing, 2500);
     const recentlyLeft = new Map();
 
     function stripRecentlyLeft(state) {
@@ -812,6 +840,10 @@
       if (prevTv && tvAnchorKey(prevTv) === tvAnchorKey(state.tv)) {
         state.tv.seekAt = prevTv.seekAt;
         state.tv.snapshotNonce = prevTv.snapshotNonce;
+        if (typeof prevTv.epoch === 'number') {
+          state.tv.epoch = prevTv.epoch;
+          state.tv.epochOwner = prevTv.epochOwner;
+        }
       } else {
         recordTvTimeAnchor(state.tv, true);
       }
@@ -831,8 +863,18 @@
       if (!tv) return 0;
       const baseSec = Math.max(0, Number(tv.seekAt || 0));
       if (tv.isPlaying === false) return baseSec;
-      const elapsed = Math.max(0, (performance.now() - localTvAnchorPerfMs) / 1000);
       const comp = !isHoldingMic ? voiceCompSec : 0;
+      // Mốc chung theo đồng hồ: vị trí tại thời điểm `epoch` (đồng hồ người phát lệnh) -> quy về đồng hồ máy này
+      if (typeof tv.epoch === 'number' && tv.epoch > 0) {
+        let off = 0;
+        if (tv.epochOwner && tv.epochOwner !== myId) {
+          const rec = clockOffsets.get(tv.epochOwner);
+          off = rec ? rec.offset : 0;
+        }
+        const elapsed = Math.max(0, (Date.now() - (tv.epoch - off)) / 1000);
+        return Number(Math.max(0, baseSec + elapsed - comp).toFixed(2));
+      }
+      const elapsed = Math.max(0, (performance.now() - localTvAnchorPerfMs) / 1000);
       return Number(Math.max(0, localTvAnchorPos + elapsed - comp).toFixed(2));
     }
 
@@ -1033,7 +1075,7 @@
     function publishRetainedState(code, state) {
       if (!mqttClient || !mqttConnected || !code) return;
       const stamped = { ...state, _sender: myId };
-      if (stamped.tv && !stamped.tv.localVideoUrl) {
+      if (stamped.tv && !stamped.tv.localVideoUrl && typeof stamped.tv.epoch !== 'number') {
         stamped.tv = { ...stamped.tv };
         stamped.tv.seekAt = stamped.tv.isPlaying === false
           ? Number(stamped.tv.seekAt || 0)
@@ -1058,7 +1100,7 @@
       if (!roomState) return null;
       const snapshot = JSON.parse(JSON.stringify(roomState));
       if (snapshot.tv && !snapshot.tv.localVideoUrl) {
-        snapshot.tv.seekAt = getCurrentLiveTvSecond();
+        if (typeof snapshot.tv.epoch !== 'number') snapshot.tv.seekAt = getCurrentLiveTvSecond();
         snapshot.tv.snapshotNonce = Date.now();
       }
       return snapshot;
@@ -1067,7 +1109,12 @@
     function saveAndBroadcast(state, eventPayload = null) {
       state.rev = Number(state.rev || 0) + 1;
       roomState = state;
-      if (state.tv && tvAnchorKey(state.tv) !== lastTvAnchorKey) {
+      const tvKeyChanged = !!state.tv && tvAnchorKey(state.tv) !== lastTvAnchorKey;
+      if (state.tv && (tvKeyChanged || (eventPayload && eventPayload.type === 'SET_TV'))) {
+        state.tv.epoch = Date.now();
+        state.tv.epochOwner = myId;
+      }
+      if (tvKeyChanged) {
         recordTvTimeAnchor(state.tv, false);
       }
       if (!activeCode) return;
@@ -1526,6 +1573,17 @@
       roomState.queue = Array.isArray(roomState.queue) ? roomState.queue : [];
       let changed = false;
 
+      if (ev.type === 'TIME_PING') {
+        if (ev.from && ev.from !== myId && activeCode) {
+          publishRoomEvent(activeCode, { type: 'TIME_PONG', to: ev.from, from: myId, t0: ev.t0, tr: Date.now() });
+        }
+        return;
+      }
+      if (ev.type === 'TIME_PONG') {
+        if (ev.to === myId && ev.from) noteClockSample(ev.from, Number(ev.t0), Number(ev.tr), Date.now());
+        return;
+      }
+
       if (ev.type === 'PLAYER_LOOK') {
         if (ev.playerId && ev.playerId !== myId) {
           const lk = remoteLooks.get(ev.playerId) || { yaw: 0, pitch: 0, cy: 0, cp: 0, t: 0 };
@@ -1719,10 +1777,10 @@
     const cssScene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 10, 30000);
 
-    const webglRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, premultipliedAlpha: true });
+    const webglRenderer = new THREE.WebGLRenderer({ antialias: !IS_MOBILE, alpha: true, premultipliedAlpha: true, powerPreference: 'high-performance' });
     webglRenderer.setSize(window.innerWidth, window.innerHeight);
-    webglRenderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    webglRenderer.shadowMap.enabled = true;
+    webglRenderer.setPixelRatio(Math.min(window.devicePixelRatio, IS_MOBILE ? 1.25 : 2));
+    webglRenderer.shadowMap.enabled = !IS_MOBILE;
     webglRenderer.shadowMap.type = THREE.PCFSoftShadowMap;
     webglRenderer.setClearColor(0x000000, 0);
     document.getElementById('webgl-container').appendChild(webglRenderer.domElement);
@@ -2480,7 +2538,7 @@
       const dirLight = new THREE.DirectionalLight(0xffffff, 1.25);
       dirLight.position.set(key === 'rich' ? S * 0.7 : -S * 0.7, S * 1.4, S * 0.8);
       dirLight.castShadow = true;
-      dirLight.shadow.mapSize.set(1024, 1024);
+      dirLight.shadow.mapSize.set(IS_MOBILE ? 512 : 1024, IS_MOBILE ? 512 : 1024);
       dirLight.shadow.camera.near = 0.5 * WORLD_SCALE;
       dirLight.shadow.camera.far = S * 3.5 * WORLD_SCALE;
       const d = S * 0.75 * WORLD_SCALE;
@@ -2987,7 +3045,7 @@
         dLeg(r, -1, 0.35 + 0.2 * Math.sin(b * 4), 0.8, 0.12); dLeg(r, 1, 0.35 + 0.2 * Math.sin(b * 4 + PH3), 0.8, 0.12);
         r.hips.position.x = Math.sin(b * 6) * 0.03; r.lift = Math.abs(Math.sin(b * 3)) * 0.02;
       } },
-      { id: 'ktv', flag: '⑳', name: 'Quẩy lên', bpm: 128, pose(r, b, t, bt) {
+      { id: 'ktv', flag: '🎬', name: 'Quẩy KTV – ICON (video 1)', bpm: 128, pose(r, b, t, bt) {
         const seq = Math.floor(bt / 2) % 4, prev = (seq + 3) % 4;
         const f = smooth01(((bt / 2) % 1) * 2.5);
         const P = KTV_POSES[seq], Q = KTV_POSES[prev];
@@ -2999,7 +3057,7 @@
         dLeg(r, -1, 0.2 + 0.15 * s2, 0.5 + 0.2 * Math.abs(s2), 0.12); dLeg(r, 1, 0.2 - 0.15 * s2, 0.5 + 0.2 * Math.abs(s2), 0.12);
         r.lift = Math.abs(s2) * 0.03;
       } },
-      { id: 'phongxanh', flag: '🟩', name: 'Lắc lư', bpm: 124, pose(r, b) {
+      { id: 'phongxanh', flag: '🟩', name: 'Phông xanh (video 2)', bpm: 124, pose(r, b) {
         const u = Math.sin(b / 2), p = Math.max(0, u), n = Math.max(0, -u);
         dArm(r, -1, 0.3, 0.9 + 0.8 * u, 0.5); dArm(r, 1, 0.3, 0.9 - 0.8 * u, 0.5);
         r.upperBody.rotation.y = u * 0.5; r.hips.position.x = u * 0.15; r.hips.rotation.z = u * 0.08;
@@ -3387,12 +3445,14 @@
       halo.position.z = 0.22; halo.scale.set(1.0, 1.0, 1);
       tilt.add(halo);
 
-      const light = new THREE.PointLight(0xffffff, 0, S * 1.1 * WORLD_SCALE, 0);
-      light.position.z = 0.3;
-      tilt.add(light);
+      // Điện thoại: bỏ đèn điểm (tốn GPU), chỉ giữ hiệu ứng tia
+      const light = IS_MOBILE ? { intensity: 0, color: new THREE.Color() } : new THREE.PointLight(0xffffff, 0, S * 1.1 * WORLD_SCALE, 0);
+      if (!IS_MOBILE) { light.position.z = 0.3; tilt.add(light); }
 
       // Mẫu tia: 8 vòng mặt cắt trên chỏm cầu (142 tia), lệch nhẹ để không đều tăm tắp như thật
-      const ringDefs = [[8, 4], [16, 8], [26, 12], [36, 16], [46, 20], [56, 24], [66, 28], [76, 30]];
+      const ringDefs = IS_MOBILE
+        ? [[10, 4], [24, 8], [38, 12], [52, 16], [66, 20], [78, 22]]
+        : [[8, 4], [16, 8], [26, 12], [36, 16], [46, 20], [56, 24], [66, 28], [76, 30]];
       const rays = [];
       ringDefs.forEach(([deg, n], ri) => {
         for (let k = 0; k < n; k++) {
@@ -3855,7 +3915,7 @@
       if (ytPlayerInstance && ytPlayerReady && typeof ytPlayerInstance.getCurrentTime === 'function') {
         try {
           const t = Number(ytPlayerInstance.getCurrentTime());
-          if (Number.isFinite(t) && t > 0) return Number(t.toFixed(2));
+          if (Number.isFinite(t) && t > 0) return Number((t + (!isHoldingMic ? voiceCompSec : 0)).toFixed(2));
         } catch {}
       }
       if (roomState && roomState.tv) {
@@ -3864,14 +3924,21 @@
       return 0;
     }
 
+    let lastSeekCmd = { sec: -1, at: 0 };
     function seekPlayerSafely(targetSec) {
-      markTvProgrammatic();
+      // Tránh tua hai lần liên tiếp tới cùng một vị trí (mỗi lần tua đều khiến video đệm lại)
+      const nowCmd = performance.now();
+      if (Math.abs(targetSec - lastSeekCmd.sec) < 0.4 && nowCmd - lastSeekCmd.at < 800) return;
+      lastSeekCmd = { sec: targetSec, at: nowCmd };
+      markTvProgrammatic(Math.max(1500, tvLoadDelaySec * 1000 + 900));
       const sec = Math.max(0, Number(targetSec || 0));
       if (ytPlayerInstance && ytPlayerReady) {
         try {
           const dur = typeof ytPlayerInstance.getDuration === 'function' ? Number(ytPlayerInstance.getDuration()) : 0;
           if (!dur || sec < dur - 1.5) {
-            ytPlayerInstance.seekTo(sec, true);
+            const lead = (roomState && roomState.tv && roomState.tv.isPlaying !== false) ? tvLoadDelaySec : 0;
+            tvSeekIssuedAt = performance.now();
+            ytPlayerInstance.seekTo(sec + lead, true);
           }
         } catch {}
       } else if (tvIframeEl && tvIframeEl.contentWindow) {
@@ -3902,6 +3969,8 @@
     }
 
     let tvProgrammaticUntil = 0;
+    let tvLoadDelaySec = 1.2;   // thời gian từ lúc tua/tải tới lúc video thật sự chạy (tự đo)
+    let tvSeekIssuedAt = 0;
     function markTvProgrammatic(ms = 1500) { tvProgrammaticUntil = Math.max(tvProgrammaticUntil, Date.now() + ms); }
     let lastVisibilityChangeAt = 0;
     document.addEventListener('visibilitychange', () => { lastVisibilityChangeAt = Date.now(); });
@@ -3913,6 +3982,8 @@
       if (isPlaying !== null) roomState.tv.isPlaying = isPlaying;
       roomState.tv.seekAt = Number(roomPos.toFixed(2));
       roomState.tv.seekNonce = Date.now();
+      roomState.tv.epoch = Date.now();
+      roomState.tv.epochOwner = myId;
       lastSeekNonce = roomState.tv.seekNonce;
       recordTvTimeAnchor(roomState.tv, false);
       updateTvRemoteButtonLabel();
@@ -3942,34 +4013,60 @@
       } catch {}
     }
 
-    // Mỗi giây: phát hiện người dùng kéo thanh tiến trình (nhảy vọt vị trí) và tự kéo lại khi lệch nhịp chung
-    let tvWdLastPos = null, tvWdLastPerf = 0, tvWdDrift = 0;
+    // Mỗi giây: (1) nhận biết người dùng kéo thanh tiến trình trên video, (2) giữ video khớp mốc chung của phòng
+    const tvWd = { pos: null, perf: 0, drift: 0 };
+    function setTvRate(rate) {
+      try {
+        if (ytPlayerInstance && ytPlayerInstance.getPlaybackRate && ytPlayerInstance.setPlaybackRate &&
+            Math.abs(ytPlayerInstance.getPlaybackRate() - rate) > 0.01) {
+          ytPlayerInstance.setPlaybackRate(rate);
+        }
+      } catch {}
+    }
     setInterval(() => {
       try {
         if (!roomState || !roomState.tv || roomState.tv.localVideoUrl || !ytPlayerInstance || !ytPlayerReady ||
-            !(window.YT && window.YT.PlayerState)) { tvWdLastPos = null; return; }
-        if (document.visibilityState !== 'visible') { tvWdLastPos = null; return; }
-        if (ytPlayerInstance.getPlayerState() !== window.YT.PlayerState.PLAYING || roomState.tv.isPlaying === false) {
-          tvWdLastPos = null; tvWdDrift = 0; return;
-        }
+            !(window.YT && window.YT.PlayerState)) { tvWd.pos = null; return; }
+        if (document.visibilityState !== 'visible') { tvWd.pos = null; return; }
+        const YTS = window.YT.PlayerState;
+        const st = ytPlayerInstance.getPlayerState();
+        if (st !== YTS.PLAYING && st !== YTS.PAUSED && st !== YTS.BUFFERING) { tvWd.pos = null; return; }
         const pos = Number(ytPlayerInstance.getCurrentTime()) || 0;
         const nowP = performance.now();
-        if (Date.now() < tvProgrammaticUntil) { tvWdLastPos = pos; tvWdLastPerf = nowP; tvWdDrift = 0; return; }
-        if (tvWdLastPos !== null) {
-          const dReal = (nowP - tvWdLastPerf) / 1000;
-          if (Math.abs((pos - tvWdLastPos) - dReal) > 3.5) {
+        if (Date.now() < tvProgrammaticUntil) { tvWd.pos = pos; tvWd.perf = nowP; tvWd.drift = 0; return; }
+
+        // (1) Vị trí nhảy vọt so với cả hai dự đoán (đang chạy / đứng yên) => người dùng vừa tua trên video
+        if (tvWd.pos !== null) {
+          const dReal = (nowP - tvWd.perf) / 1000;
+          const jump = Math.min(Math.abs(pos - tvWd.pos), Math.abs(pos - (tvWd.pos + dReal)));
+          if (jump > 2.5) {
             broadcastTvState(null, pos);
-            tvWdLastPos = pos; tvWdLastPerf = nowP; tvWdDrift = 0;
+            tvWd.pos = pos; tvWd.perf = nowP; tvWd.drift = 0;
+            setTvRate(1);
             return;
           }
         }
-        tvWdLastPos = pos; tvWdLastPerf = nowP;
-        const diff = pos - getTargetSyncedSecond(roomState.tv);
-        if (Math.abs(diff) > 1.0) {
-          tvWdDrift++;
-          if (tvWdDrift >= 2) { markTvProgrammatic(); seekPlayerSafely(getTargetSyncedSecond(roomState.tv)); tvWdDrift = 0; }
+        tvWd.pos = pos; tvWd.perf = nowP;
+
+        // (2) Lệch nhỏ: nhích tốc độ phát; lệch lớn: tua một lần (có cộng độ trễ tải)
+        if (st !== YTS.PLAYING || roomState.tv.isPlaying === false) { tvWd.drift = 0; setTvRate(1); return; }
+        const diff = pos - getTargetSyncedSecond(roomState.tv);   // dương = đang nhanh hơn phòng
+        const ad = Math.abs(diff);
+        if (ad > 3) {
+          tvWd.drift++;
+          if (tvWd.drift >= 2) {
+            seekPlayerSafely(getTargetSyncedSecond(roomState.tv));
+            tvWd.drift = 0;
+            setTvRate(1);
+          }
+        } else if (ad > 0.7) {
+          tvWd.drift = 0;
+          setTvRate(diff < 0 ? 1.25 : 0.75);
+        } else if (ad < 0.25) {
+          tvWd.drift = 0;
+          setTvRate(1);
         } else {
-          tvWdDrift = 0;
+          tvWd.drift = 0;
         }
       } catch {}
     }, 1000);
@@ -4202,6 +4299,11 @@
             },
             onStateChange: (ev) => {
               handleUserDrivenTvState(ev);
+              if (ev.data === window.YT.PlayerState.PLAYING && tvSeekIssuedAt > 0) {
+                const d = (performance.now() - tvSeekIssuedAt) / 1000;
+                if (d > 0.1 && d < 12) tvLoadDelaySec = Math.min(6, Math.max(0.3, tvLoadDelaySec * 0.5 + d * 0.5));
+                tvSeekIssuedAt = 0;
+              }
               if (ev.data === window.YT.PlayerState.ENDED) {
                 handleVideoEndedAutoNext();
               } else if (ev.data === window.YT.PlayerState.PLAYING) {
@@ -4293,9 +4395,10 @@
           currentLoadedVid = tv.videoId;
           lastSeekNonce = tv.seekNonce || 0;
           autoAdvanceLockVid = null;
+          tvSeekIssuedAt = performance.now();
           ytPlayerInstance.loadVideoById({
             videoId: tv.videoId,
-            startSeconds: targetSec
+            startSeconds: targetSec + (tv.isPlaying !== false ? tvLoadDelaySec : 0)
           });
           if (userGestureUnlocked) {
             ytPlayerInstance.unMute();
@@ -5125,10 +5228,16 @@
       document.getElementById('btn-play-now-direct').disabled = !enabled;
     }
 
+    const YT_URL_ERR_DEFAULT = document.getElementById('yt-url-error').textContent;
+    let ytPreviewSeq = 0;
+    let ytPreviewTimer = null;
+
     async function handleYouTubeUrlInput() {
       const raw = document.getElementById('yt-url-input').value.trim();
       const card = document.getElementById('yt-preview-card');
       const errEl = document.getElementById('yt-url-error');
+      const thumb = document.getElementById('yt-preview-thumb');
+      const seq = ++ytPreviewSeq;
 
       if (!raw) {
         card.classList.remove('visible');
@@ -5141,33 +5250,55 @@
       const vid = extractYouTubeId(raw);
       if (!vid) {
         card.classList.remove('visible');
+        errEl.textContent = YT_URL_ERR_DEFAULT;
         errEl.style.display = 'block';
         setPreviewButtonsEnabled(false);
         previewedSong = null;
         return;
       }
 
+      // Chưa tải ảnh bìa cho tới khi xác minh video có thật (tránh lỗi 404 khi mã không tồn tại)
       errEl.style.display = 'none';
-      document.getElementById('yt-preview-thumb').src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
-      document.getElementById('yt-preview-title').textContent = 'Đang lấy tiêu đề bài hát...';
+      thumb.onerror = null;
+      thumb.removeAttribute('src');
+      document.getElementById('yt-preview-title').textContent = 'Đang kiểm tra video...';
       document.getElementById('yt-preview-author').textContent = `YouTube ID: ${vid}`;
       card.classList.add('visible');
+      previewedSong = null;
+      setPreviewButtonsEnabled(false);
 
-      previewedSong = { videoId: vid, localVideoUrl: null, title: `Karaoke YouTube (${vid})` };
-      setPreviewButtonsEnabled(true);
-
+      let data = null;
+      let reachable = true;
       try {
         const res = await fetch(`https://noembed.com/embed?url=https://www.youtube.com/watch?v=${vid}`);
-        const data = await res.json();
-        if (data && data.title) {
-          previewedSong.title = data.title;
-          document.getElementById('yt-preview-title').textContent = data.title;
-          document.getElementById('yt-preview-author').textContent = `Kênh: ${data.author_name || 'YouTube'}`;
-        }
-      } catch {}
+        data = await res.json();
+      } catch { reachable = false; }
+      if (seq !== ytPreviewSeq) return;   // người dùng đã nhập nội dung khác
+
+      if (reachable && (!data || !data.title)) {
+        card.classList.remove('visible');
+        errEl.textContent = '⚠️ Không tìm thấy video với mã này (hoặc video bị chặn/riêng tư). Hãy kiểm tra lại link.';
+        errEl.style.display = 'block';
+        return;
+      }
+
+      const title = data && data.title ? data.title : `Karaoke YouTube (${vid})`;
+      thumb.onerror = () => {
+        thumb.onerror = () => { thumb.onerror = null; thumb.removeAttribute('src'); };
+        thumb.src = `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`;
+      };
+      thumb.src = (data && data.thumbnail_url) || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+      document.getElementById('yt-preview-title').textContent = title;
+      document.getElementById('yt-preview-author').textContent =
+        data && data.author_name ? `Kênh: ${data.author_name}` : `YouTube ID: ${vid}`;
+      previewedSong = { videoId: vid, localVideoUrl: null, title };
+      setPreviewButtonsEnabled(true);
     }
 
-    document.getElementById('yt-url-input').addEventListener('input', handleYouTubeUrlInput);
+    document.getElementById('yt-url-input').addEventListener('input', () => {
+      clearTimeout(ytPreviewTimer);
+      ytPreviewTimer = setTimeout(handleYouTubeUrlInput, 350);
+    });
 
     document.querySelectorAll('.chip-song').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -5793,6 +5924,11 @@
 
     function animate() {
       requestAnimationFrame(animate);
+      if (IS_MOBILE) {
+        const nowMs = performance.now();
+        if (nowMs - lastFrameMs < 30) return;   // ~30 khung hình/giây trên điện thoại: mượt hơn và đỡ nóng máy
+        lastFrameMs = nowMs;
+      }
       const t = clock.getElapsedTime();
       const now = Date.now();
 
